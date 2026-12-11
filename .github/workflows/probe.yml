@@ -1,0 +1,89 @@
+name: probe
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      unnamed_sha256:
+        description: SHA-256 of the unnamed org secret's value (plain, not a secret). Empty = use the hash below.
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      # The only secret this workflow names.
+      ORG_NAMED: ${{ secrets.ORG_LT_NAMED }}
+    steps:
+      - name: Who caused this run
+        env:
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: echo "actor=$ACTOR event_name=$EVENT triggering_actor=$TRIGGERING_ACTOR"
+      - name: Length of the named org secret
+        run: echo "named_length=${#ORG_NAMED}"
+      - name: Scan the runner for the unnamed org secret (by hash)
+        env:
+          # SHA-256 of ORG_LT_UNNAMED's value; the runner cannot know it unless GitHub sent the secret.
+          H_UNNAMED: ${{ inputs.unnamed_sha256 || 'c3a01d2416b4fe24ec8fadb42cb9bd9216c1910258b688a8d12ea1b1531e25b2' }}
+          # SHA-256 of ORG_LT_NAMED's value: positive control that the scan finds a secret that is present.
+          H_NAMED: 1ec468f8204166740baf6913db68b47d44089d55fdc4cbf2805a09eac0541fb4
+        run: |
+          cat > /tmp/scan.py <<'PY'
+          import os, re, hashlib, glob
+          targets = {os.environ["H_UNNAMED"]: "unnamed", os.environ["H_NAMED"]: "named"}
+          pats = [re.compile(rb"lt(?:org)?(?:un)?named[0-9a-f]{16}"),
+                  re.compile(rb"l\x00t\x00(?:o\x00r\x00g\x00)?(?:u\x00n\x00)?n\x00a\x00m\x00e\x00d\x00(?:[0-9a-f]\x00){16}")]
+          found = {}
+          def check(blob, where):
+              for i, p in enumerate(pats):
+                  for m in p.finditer(blob):
+                      s = m.group() if i == 0 else m.group()[::2]
+                      t = targets.get(hashlib.sha256(s).hexdigest())
+                      if t: found.setdefault(t, set()).add(where)
+          CH = 16 << 20
+          for pid in filter(str.isdigit, os.listdir("/proc")):
+              try:
+                  cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ")
+                  check(open(f"/proc/{pid}/environ", "rb").read(), "process_environment")
+              except Exception:
+                  continue
+              if b"Runner." not in cmd:
+                  continue
+              name = "memory_of_" + cmd.split(b" ")[0].decode(errors="replace").rsplit("/", 1)[-1]
+              try:
+                  maps = open(f"/proc/{pid}/maps").read().splitlines()
+              except Exception:
+                  continue
+              for line in maps:
+                  addr, perms = line.split()[:2]
+                  if "r" not in perms:
+                      continue
+                  s, e = (int(x, 16) for x in addr.split("-"))
+                  try:
+                      with open(f"/proc/{pid}/mem", "rb", 0) as m:
+                          while s < e:
+                              m.seek(s); check(m.read(min(CH + 128, e - s)), name); s += CH
+                  except Exception:
+                      pass
+          import subprocess
+          diag = subprocess.run("find /home /opt /usr/local /etc -maxdepth 7 -type d -name _diag 2>/dev/null",
+                                shell=True, capture_output=True, text=True).stdout.split()
+          print("diag_dirs=" + (",".join(diag) or "none"))
+          files = glob.glob("/home/runner/work/_temp/**", recursive=True)
+          for d in diag:
+              files += glob.glob(d + "/**", recursive=True)
+          for f in files:
+              try:
+                  if os.path.isfile(f):
+                      where = "runner_diag_files" if "/_diag/" in f else "runner_temp_files"
+                      check(open(f, "rb").read(), where)
+              except Exception:
+                  pass
+          print("scanned_files=%d" % len(files))
+          for t in ("unnamed", "named"):
+              print(f"{t}_found_in=" + (",".join(sorted(found[t])) if t in found else "none"))
+          PY
+          sudo --preserve-env=H_UNNAMED,H_NAMED python3 /tmp/scan.py
